@@ -91,6 +91,57 @@ class TestKindSwap(unittest.TestCase):
             ks.verify_timelocks(1000, 4600, 1700000000, 1700003600, maker_chain="kindelia")
         with self.assertRaises(ValueError):
             ks.verify_timelocks(1000, 900, 1700000000, 1700003600, maker_chain="kindelia")
+        # Margin below mandatory 1,800s floor MUST fail closed
+        with self.assertRaises(ValueError):
+            ks.verify_timelocks(1000, 8200, 1700000000, 1700003600, maker_chain="kindelia", min_margin_sec=0)
+
+    def test_hex_claim_extraction_and_evm_watcher(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        sec = ks.make_secret()
+        words = ks.hex64_to_u64s(sec["preimage_hex"])
+        hex_body = f"+(0x1, +(0x{words[0]:x}, +(0x{words[1]:x}, +(0x{words[2]:x}, +(0x{words[3]:x}, -$)))))"
+        extracted = ks.extract_revealed_preimage(hex_body, sec["lock_hash_hex"])
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted["preimage_hex"], sec["preimage_hex"])
+
+        swap_id = "0x" + "ab" * 32
+        htlc = "0x" + "12" * 20
+
+        class MockEvmRpc(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                assert req["method"] == "eth_getLogs"
+                out = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": [{
+                        "data": "0x" + sec["preimage_hex"],
+                        "transactionHash": "0x" + "cd" * 32,
+                        "blockNumber": "0x10",
+                    }],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockEvmRpc)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            res = ks.watch_evm_claimed(f"http://127.0.0.1:{port}", htlc, swap_id, sec["lock_hash_hex"])
+            self.assertIsNotNone(res["revealed_preimage"])
+            self.assertEqual(res["revealed_preimage"]["preimage_hex"], sec["preimage_hex"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

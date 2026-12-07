@@ -136,10 +136,14 @@ def verify_timelocks(
     The party who locks FIRST (maker) MUST have strictly more remaining time than
     the party who locks SECOND (taker) by at least min_margin_sec.
     """
+    if int(min_margin_sec) < MIN_TIMELOCK_MARGIN_SEC:
+        raise ValueError(
+            f"min_margin_sec={min_margin_sec}s is below mandatory floor {MIN_TIMELOCK_MARGIN_SEC}s"
+        )
     ki_rem = int(kindelia_deadline_height) - int(kindelia_tip_height)
     evm_rem = int(evm_deadline_unix) - int(evm_now_unix)
     if ki_rem <= 0:
-        raise ValueError(f"Kindelia HTLC already expired (remaining={ki_rem}s)")
+        raise ValueError(f"Kindelia HTLC already expired (remaining={ki_rem} blocks)")
     if evm_rem <= 0:
         raise ValueError(f"EVM HTLC already expired (remaining={evm_rem}s)")
     if maker_chain == "kindelia":
@@ -152,30 +156,33 @@ def verify_timelocks(
     if not safe:
         raise ValueError(
             f"unsafe timelock margin: maker_chain={maker_chain} margin={margin}s < required {min_margin_sec}s "
-            f"(kindelia_rem={ki_rem}s, evm_rem={evm_rem}s)"
+            f"(kindelia_rem_est={ki_rem}s [{ki_rem} blocks], evm_rem={evm_rem}s)"
         )
     return {
         "safe": True,
         "maker_chain": maker_chain,
+        "kindelia_remaining_blocks": ki_rem,
         "kindelia_remaining_sec": ki_rem,
+        "kindelia_remaining_sec_est": ki_rem,
         "evm_remaining_sec": evm_rem,
         "safety_margin_sec": margin,
     }
 
 
+_U64_LIT = r"(?:0x[0-9a-fA-F]{1,16}|\d+)"
 CLAIM_WORDS_RE = re.compile(
-    r"\+\(\s*1\s*,\s*\+\(\s*(\d+)\s*,\s*\+\(\s*(\d+)\s*,\s*\+\(\s*(\d+)\s*,\s*\+\(\s*(\d+)\s*,\s*-\$\s*\)\s*\)\s*\)\s*\)\s*\)"
+    rf"\+\(\s*(?:1|0x0*1)\s*,\s*\+\(\s*({_U64_LIT})\s*,\s*\+\(\s*({_U64_LIT})\s*,\s*\+\(\s*({_U64_LIT})\s*,\s*\+\(\s*({_U64_LIT})\s*,\s*-\$\s*\)\s*\)\s*\)\s*\)\s*\)"
 )
 
 
 def extract_revealed_preimage(tx_body: str, expected_lock_hash: str = ""):
-    """Extracts a revealed 32-byte preimage from a Kindelia HTLC claim transaction body."""
+    """Extracts a revealed 32-byte preimage from a Kindelia HTLC claim transaction body (decimal or 0x hex U64s)."""
     if not tx_body:
         return None
     exp = expected_lock_hash.strip().lower().removeprefix("0x") if expected_lock_hash else ""
     for m in CLAIM_WORDS_RE.finditer(tx_body):
-        words = [int(m.group(i)) for i in range(1, 5)]
         try:
+            words = [int(m.group(i), 0) for i in range(1, 5)]
             pre = u64s_to_hex64(words)
         except ValueError:
             continue
@@ -183,6 +190,70 @@ def extract_revealed_preimage(tx_body: str, expected_lock_hash: str = ""):
         if not exp or digest == exp:
             return {"preimage_hex": pre, "evm_preimage": "0x" + pre, "lock_hash_hex": digest}
     return None
+
+
+def watch_evm_claimed(
+    evm_rpc: str,
+    htlc_addr: str,
+    swap_id: str,
+    lock_hash: str = "",
+    from_block: int = 0,
+    to_block: str = "latest",
+) -> dict:
+    """Queries EVM JSON-RPC eth_getLogs for Claimed(bytes32 indexed swapId, bytes32 preimage)."""
+    contract = htlc_addr.strip().lower()
+    if not re.match(r"^0x[0-9a-f]{40}$", contract):
+        raise ValueError("htlc_addr must be a 0x-prefixed 20-byte hex address")
+    sid = swap_id.strip().lower()
+    if not sid.startswith("0x"):
+        sid = "0x" + sid
+    if not re.match(r"^0x[0-9a-f]{64}$", sid):
+        raise ValueError("swap_id must be 32-byte hex")
+    exp = lock_hash.strip().lower().removeprefix("0x") if lock_hash else ""
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getLogs",
+        "params": [{
+            "address": contract,
+            "fromBlock": hex(int(from_block)),
+            "toBlock": to_block,
+            "topics": [None, sid],
+        }],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        evm_rpc,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "kind-swap/0.1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        raise RuntimeError(f"failed to query EVM RPC {evm_rpc}: {e}") from e
+    if "error" in resp and resp["error"]:
+        raise RuntimeError(f"EVM RPC error: {resp['error']}")
+    revealed = None
+    for log in resp.get("result") or []:
+        data = str(log.get("data", "")).strip().lower().removeprefix("0x")
+        if len(data) != 64 or not HEX64_RE.match(data):
+            continue
+        digest = sha3_preimage(data)
+        if not exp or digest == exp:
+            revealed = {
+                "preimage_hex": data,
+                "evm_preimage": "0x" + data,
+                "lock_hash_hex": digest,
+                "evm_tx_hash": log.get("transactionHash"),
+                "evm_block_number": log.get("blockNumber"),
+            }
+            break
+    return {
+        "evm_contract": contract,
+        "swap_id": sid,
+        "revealed_preimage": revealed,
+    }
 
 
 def watch_contract(rpc_base: str, contract_addr: str, lock_hash: str = "") -> dict:
@@ -198,23 +269,31 @@ def watch_contract(rpc_base: str, contract_addr: str, lock_hash: str = "") -> di
         entry = json.loads(r.read().decode("utf-8"))
     tip = (info.get("best") or {}).get("height", -1)
     revealed = None
+    req_h = urllib.request.Request(f"{base}/history/{addr}", headers={"User-Agent": "kind-swap/0.1.0"})
     try:
-        req_h = urllib.request.Request(f"{base}/history/{addr}", headers={"User-Agent": "kind-swap/0.1.0"})
         with urllib.request.urlopen(req_h, timeout=8) as r:
             hist = json.loads(r.read().decode("utf-8"))
-        for row in (hist.get("received") or []) + (hist.get("txs") or []):
-            txh = row.get("hash")
-            if not txh:
-                continue
-            with urllib.request.urlopen(urllib.request.Request(f"{base}/tx/{txh}", headers={"User-Agent": "kind-swap/0.1.0"}), timeout=8) as tr:
+    except Exception as e:
+        raise RuntimeError(f"failed to fetch history for {addr}: {e}") from e
+    seen_txs = set()
+    rows = (hist.get("calls") or []) + (hist.get("received") or []) + (hist.get("txs") or [])
+    for row in rows:
+        txh = row.get("hash")
+        if not txh or txh in seen_txs:
+            continue
+        seen_txs.add(txh)
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/tx/{txh}", headers={"User-Agent": "kind-swap/0.1.0"}), timeout=8
+            ) as tr:
                 tx = json.loads(tr.read().decode("utf-8"))
-            found = extract_revealed_preimage(tx.get("body", ""), lock_hash)
-            if found:
-                found["tx_hash"] = txh
-                revealed = found
-                break
-    except Exception:
-        pass
+        except Exception as e:
+            raise RuntimeError(f"failed to fetch tx {txh}: {e}") from e
+        found = extract_revealed_preimage(tx.get("body", ""), lock_hash)
+        if found:
+            found["tx_hash"] = txh
+            revealed = found
+            break
     return {
         "contract": addr,
         "tip_height": tip,
@@ -257,6 +336,13 @@ def main():
     pw.add_argument("--lock-hash", default="")
     pw.add_argument("--rpc", default="https://api.kiscan.xyz")
 
+    pe = sub.add_parser("watch-evm", help="Watch an EVM EvmSha3Htlc swapId via eth_getLogs for a revealed preimage")
+    pe.add_argument("--evm-rpc", required=True)
+    pe.add_argument("--htlc", required=True)
+    pe.add_argument("--swap-id", required=True)
+    pe.add_argument("--lock-hash", default="")
+    pe.add_argument("--from-block", type=int, default=0)
+
     args = p.parse_args()
     try:
         if args.cmd == "secret":
@@ -275,6 +361,8 @@ def main():
             )
         elif args.cmd == "watch":
             res = watch_contract(args.rpc, args.contract, args.lock_hash)
+        elif args.cmd == "watch-evm":
+            res = watch_evm_claimed(args.evm_rpc, args.htlc, args.swap_id, args.lock_hash, args.from_block)
         print(json.dumps(res, indent=2))
         return 0
     except Exception as e:

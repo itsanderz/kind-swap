@@ -10,6 +10,7 @@ contract EvmSha3Htlc {
     struct Swap {
         address sender;
         address recipient;
+        address token; // address(0) for native ETH; ERC-20 contract address (e.g. USDC) otherwise
         bytes32 lockHash;
         uint64 deadline;
         uint256 amount;
@@ -18,7 +19,7 @@ contract EvmSha3Htlc {
 
     mapping(bytes32 => Swap) public swaps;
 
-    event Locked(bytes32 indexed swapId, address indexed sender, address indexed recipient, bytes32 lockHash, uint64 deadline, uint256 amount);
+    event Locked(bytes32 indexed swapId, address indexed sender, address indexed recipient, address token, bytes32 lockHash, uint64 deadline, uint256 amount);
     event Claimed(bytes32 indexed swapId, bytes32 preimage);
     event Refunded(bytes32 indexed swapId);
 
@@ -29,18 +30,53 @@ contract EvmSha3Htlc {
         require(lockHash != bytes32(0), "zero lockHash");
         require(deadline > block.timestamp, "deadline must be in future");
 
-        swapId = keccak256(abi.encodePacked(msg.sender, recipient, lockHash, deadline, msg.value));
+        swapId = keccak256(abi.encodePacked(msg.sender, recipient, address(0), lockHash, deadline, msg.value));
         require(swaps[swapId].sender == address(0), "swap already exists");
 
         swaps[swapId] = Swap({
             sender: msg.sender,
             recipient: recipient,
+            token: address(0),
             lockHash: lockHash,
             deadline: deadline,
             amount: msg.value,
             settled: false
         });
-        emit Locked(swapId, msg.sender, recipient, lockHash, deadline, msg.value);
+        emit Locked(swapId, msg.sender, recipient, address(0), lockHash, deadline, msg.value);
+    }
+
+    /// @notice Lock an ERC-20 token (e.g. USDC) under a NIST SHA3-256 lockHash matching kind-std/htlc.nb.
+    function lockERC20(
+        address token,
+        address recipient,
+        bytes32 lockHash,
+        uint64 deadline,
+        uint256 amount
+    ) external returns (bytes32 swapId) {
+        require(token != address(0) && token.code.length > 0, "invalid token");
+        require(amount > 0, "amount must be > 0");
+        require(recipient != address(0), "zero recipient");
+        require(lockHash != bytes32(0), "zero lockHash");
+        require(deadline > block.timestamp, "deadline must be in future");
+
+        uint256 balBefore = _erc20BalanceOf(token, address(this));
+        _safeTransferFrom(token, msg.sender, address(this), amount);
+        uint256 received = _erc20BalanceOf(token, address(this)) - balBefore;
+        require(received == amount, "fee-on-transfer unsupported");
+
+        swapId = keccak256(abi.encodePacked(msg.sender, recipient, token, lockHash, deadline, amount));
+        require(swaps[swapId].sender == address(0), "swap already exists");
+
+        swaps[swapId] = Swap({
+            sender: msg.sender,
+            recipient: recipient,
+            token: token,
+            lockHash: lockHash,
+            deadline: deadline,
+            amount: amount,
+            settled: false
+        });
+        emit Locked(swapId, msg.sender, recipient, token, lockHash, deadline, amount);
     }
 
     /// @notice Claim locked funds by revealing the 32-byte preimage whose NIST SHA3-256 equals lockHash.
@@ -48,12 +84,17 @@ contract EvmSha3Htlc {
         Swap storage s = swaps[swapId];
         require(s.sender != address(0), "unknown swap");
         require(!s.settled, "already settled");
+        require(block.timestamp < s.deadline, "deadline reached");
         require(sha3_256_bytes32(preimage) == s.lockHash, "bad preimage");
 
         s.settled = true;
         emit Claimed(swapId, preimage);
-        (bool ok, ) = s.recipient.call{value: s.amount}("");
-        require(ok, "transfer failed");
+        if (s.token == address(0)) {
+            (bool ok, ) = s.recipient.call{value: s.amount}("");
+            require(ok, "transfer failed");
+        } else {
+            _safeTransfer(s.token, s.recipient, s.amount);
+        }
     }
 
     /// @notice Refund locked funds to sender once block.timestamp >= deadline.
@@ -65,8 +106,28 @@ contract EvmSha3Htlc {
 
         s.settled = true;
         emit Refunded(swapId);
-        (bool ok, ) = s.sender.call{value: s.amount}("");
-        require(ok, "transfer failed");
+        if (s.token == address(0)) {
+            (bool ok, ) = s.sender.call{value: s.amount}("");
+            require(ok, "transfer failed");
+        } else {
+            _safeTransfer(s.token, s.sender, s.amount);
+        }
+    }
+
+    function _erc20BalanceOf(address token, address account) private view returns (uint256) {
+        (bool ok, bytes memory data) = token.staticcall(abi.encodeWithSelector(0x70a08231, account));
+        require(ok && data.length >= 32, "balanceOf failed");
+        return abi.decode(data, (uint256));
+    }
+
+    function _safeTransfer(address token, address to, uint256 amount) private {
+        (bool ok, bytes memory data) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));
+        require(ok && (data.length == 0 || abi.decode(data, (bool))), "erc20 transfer failed");
+    }
+
+    function _safeTransferFrom(address token, address from, address to, uint256 amount) private {
+        (bool ok, bytes memory data) = token.call(abi.encodeWithSelector(0x23b872dd, from, to, amount));
+        require(ok && (data.length == 0 || abi.decode(data, (bool))), "erc20 transferFrom failed");
     }
 
     /// @notice Exact NIST SHA3-256 (FIPS 202, 0x06 domain byte) of a 32-byte input.
